@@ -1,0 +1,491 @@
+<?xml version="1.0" standalone="no"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg version="1.1" width="1200" height="714" onload="init(evt)" viewBox="0 0 1200 714" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:fg="http://github.com/jonhoo/inferno"><!--Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples.--><!--NOTES: --><defs><linearGradient id="background" y1="0" y2="1" x1="0" x2="0"><stop stop-color="#eeeeee" offset="5%"/><stop stop-color="#eeeeb0" offset="95%"/></linearGradient></defs><style type="text/css">
+text { font-family:monospace; font-size:12px }
+#title { text-anchor:middle; font-size:17px; }
+#matched { text-anchor:end; }
+#search { text-anchor:end; opacity:0.1; cursor:pointer; }
+#search:hover, #search.show { opacity:1; }
+#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+#unzoom { cursor:pointer; }
+#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+.hide { display:none; }
+.parent { opacity:0.5; }
+</style><script type="text/ecmascript"><![CDATA[
+        var nametype = 'Function:';
+        var fontsize = 12;
+        var fontwidth = 0.59;
+        var xpad = 10;
+        var inverted = true;
+        var searchcolor = 'rgb(230,0,230)';
+        var fluiddrawing = true;
+        var truncate_text_right = false;
+    ]]><![CDATA["use strict";
+var details, searchbtn, unzoombtn, matchedtxt, svg, searching, frames, known_font_width;
+function init(evt) {
+    details = document.getElementById("details").firstChild;
+    searchbtn = document.getElementById("search");
+    unzoombtn = document.getElementById("unzoom");
+    matchedtxt = document.getElementById("matched");
+    svg = document.getElementsByTagName("svg")[0];
+    frames = document.getElementById("frames");
+    known_font_width = get_monospace_width(frames);
+    total_samples = parseInt(frames.attributes.total_samples.value);
+    searching = 0;
+
+    // Use GET parameters to restore a flamegraph's state.
+    var restore_state = function() {
+        var params = get_params();
+        if (params.x && params.y)
+            zoom(find_group(document.querySelector('[*|x="' + params.x + '"][y="' + params.y + '"]')));
+        if (params.s)
+            search(params.s);
+    };
+
+    if (fluiddrawing) {
+        // Make width dynamic so the SVG fits its parent's width.
+        svg.removeAttribute("width");
+        // Edge requires us to have a viewBox that gets updated with size changes.
+        var isEdge = /Edge\/\d./i.test(navigator.userAgent);
+        if (!isEdge) {
+            svg.removeAttribute("viewBox");
+        }
+        var update_for_width_change = function() {
+            if (isEdge) {
+                svg.attributes.viewBox.value = "0 0 " + svg.width.baseVal.value + " " + svg.height.baseVal.value;
+            }
+
+            // Keep consistent padding on left and right of frames container.
+            frames.attributes.width.value = svg.width.baseVal.value - xpad * 2;
+
+            // Text truncation needs to be adjusted for the current width.
+            update_text_for_elements(frames.children);
+
+            // Keep search elements at a fixed distance from right edge.
+            var svgWidth = svg.width.baseVal.value;
+            searchbtn.attributes.x.value = svgWidth - xpad;
+            matchedtxt.attributes.x.value = svgWidth - xpad;
+        };
+        window.addEventListener('resize', function() {
+            update_for_width_change();
+        });
+        // This needs to be done asynchronously for Safari to work.
+        setTimeout(function() {
+            unzoom();
+            update_for_width_change();
+            restore_state();
+        }, 0);
+    } else {
+        restore_state();
+    }
+}
+// event listeners
+window.addEventListener("click", function(e) {
+    var target = find_group(e.target);
+    if (target) {
+        if (target.nodeName == "a") {
+            if (e.ctrlKey === false) return;
+            e.preventDefault();
+        }
+        if (target.classList.contains("parent")) unzoom();
+        zoom(target);
+
+        // set parameters for zoom state
+        var el = target.querySelector("rect");
+        if (el && el.attributes && el.attributes.y && el.attributes["fg:x"]) {
+            var params = get_params()
+            params.x = el.attributes["fg:x"].value;
+            params.y = el.attributes.y.value;
+            history.replaceState(null, null, parse_params(params));
+        }
+    }
+    else if (e.target.id == "unzoom") {
+        unzoom();
+
+        // remove zoom state
+        var params = get_params();
+        if (params.x) delete params.x;
+        if (params.y) delete params.y;
+        history.replaceState(null, null, parse_params(params));
+    }
+    else if (e.target.id == "search") search_prompt();
+}, false)
+// mouse-over for info
+// show
+window.addEventListener("mouseover", function(e) {
+    var target = find_group(e.target);
+    if (target) details.nodeValue = nametype + " " + g_to_text(target);
+}, false)
+// clear
+window.addEventListener("mouseout", function(e) {
+    var target = find_group(e.target);
+    if (target) details.nodeValue = ' ';
+}, false)
+// ctrl-F for search
+window.addEventListener("keydown",function (e) {
+    if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+        e.preventDefault();
+        search_prompt();
+    }
+}, false)
+// functions
+function get_params() {
+    var params = {};
+    var paramsarr = window.location.search.substr(1).split('&');
+    for (var i = 0; i < paramsarr.length; ++i) {
+        var tmp = paramsarr[i].split("=");
+        if (!tmp[0] || !tmp[1]) continue;
+        params[tmp[0]]  = decodeURIComponent(tmp[1]);
+    }
+    return params;
+}
+function parse_params(params) {
+    var uri = "?";
+    for (var key in params) {
+        uri += key + '=' + encodeURIComponent(params[key]) + '&';
+    }
+    if (uri.slice(-1) == "&")
+        uri = uri.substring(0, uri.length - 1);
+    if (uri == '?')
+        uri = window.location.href.split('?')[0];
+    return uri;
+}
+function find_child(node, selector) {
+    var children = node.querySelectorAll(selector);
+    if (children.length) return children[0];
+    return;
+}
+function find_group(node) {
+    var parent = node.parentElement;
+    if (!parent) return;
+    if (parent.id == "frames") return node;
+    return find_group(parent);
+}
+function orig_save(e, attr, val) {
+    if (e.attributes["fg:orig_" + attr] != undefined) return;
+    if (e.attributes[attr] == undefined) return;
+    if (val == undefined) val = e.attributes[attr].value;
+    e.setAttribute("fg:orig_" + attr, val);
+}
+function orig_load(e, attr) {
+    if (e.attributes["fg:orig_"+attr] == undefined) return;
+    e.attributes[attr].value = e.attributes["fg:orig_" + attr].value;
+    e.removeAttribute("fg:orig_" + attr);
+}
+function g_to_text(e) {
+    var text = find_child(e, "title").firstChild.nodeValue;
+    return (text)
+}
+function g_to_func(e) {
+    var func = g_to_text(e);
+    // if there's any manipulation we want to do to the function
+    // name before it's searched, do it here before returning.
+    return (func);
+}
+function get_monospace_width(frames) {
+    // Given the id="frames" element, return the width of text characters if
+    // this is a monospace font, otherwise return 0.
+    text = find_child(frames.children[0], "text");
+    originalContent = text.textContent;
+    text.textContent = "!";
+    bangWidth = text.getComputedTextLength();
+    text.textContent = "W";
+    wWidth = text.getComputedTextLength();
+    text.textContent = originalContent;
+    if (bangWidth === wWidth) {
+        return bangWidth;
+    } else {
+        return 0;
+    }
+}
+function update_text_for_elements(elements) {
+    // In order to render quickly in the browser, you want to do one pass of
+    // reading attributes, and one pass of mutating attributes. See
+    // https://web.dev/avoid-large-complex-layouts-and-layout-thrashing/ for details.
+
+    // Fall back to inefficient calculation, if we're variable-width font.
+    // TODO This should be optimized somehow too.
+    if (known_font_width === 0) {
+        for (var i = 0; i < elements.length; i++) {
+            update_text(elements[i]);
+        }
+        return;
+    }
+
+    var textElemNewAttributes = [];
+    for (var i = 0; i < elements.length; i++) {
+        var e = elements[i];
+        var r = find_child(e, "rect");
+        var t = find_child(e, "text");
+        var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+        var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+        var newX = format_percent((parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+
+        // Smaller than this size won't fit anything
+        if (w < 2 * known_font_width) {
+            textElemNewAttributes.push([newX, ""]);
+            continue;
+        }
+
+        // Fit in full text width
+        if (txt.length * known_font_width < w) {
+            textElemNewAttributes.push([newX, txt]);
+            continue;
+        }
+
+        var substringLength = Math.floor(w / known_font_width) - 2;
+        if (truncate_text_right) {
+            // Truncate the right side of the text.
+            textElemNewAttributes.push([newX, txt.substring(0, substringLength) + ".."]);
+            continue;
+        } else {
+            // Truncate the left side of the text.
+            textElemNewAttributes.push([newX, ".." + txt.substring(txt.length - substringLength, txt.length)]);
+            continue;
+        }
+    }
+
+    console.assert(textElemNewAttributes.length === elements.length, "Resize failed, please file a bug at https://github.com/jonhoo/inferno/");
+
+    // Now that we know new textContent, set it all in one go so we don't refresh a bazillion times.
+    for (var i = 0; i < elements.length; i++) {
+        var e = elements[i];
+        var values = textElemNewAttributes[i];
+        var t = find_child(e, "text");
+        t.attributes.x.value = values[0];
+        t.textContent = values[1];
+    }
+}
+
+function update_text(e) {
+    var r = find_child(e, "rect");
+    var t = find_child(e, "text");
+    var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+    var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+    t.attributes.x.value = format_percent((parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+
+    // Smaller than this size won't fit anything
+    if (w < 2 * fontsize * fontwidth) {
+        t.textContent = "";
+        return;
+    }
+    t.textContent = txt;
+    // Fit in full text width
+    if (t.getComputedTextLength() < w)
+        return;
+    if (truncate_text_right) {
+        // Truncate the right side of the text.
+        for (var x = txt.length - 2; x > 0; x--) {
+            if (t.getSubStringLength(0, x + 2) <= w) {
+                t.textContent = txt.substring(0, x) + "..";
+                return;
+            }
+        }
+    } else {
+        // Truncate the left side of the text.
+        for (var x = 2; x < txt.length; x++) {
+            if (t.getSubStringLength(x - 2, txt.length) <= w) {
+                t.textContent = ".." + txt.substring(x, txt.length);
+                return;
+            }
+        }
+    }
+    t.textContent = "";
+}
+// zoom
+function zoom_reset(e) {
+    if (e.tagName == "rect") {
+        e.attributes.x.value = format_percent(100 * parseInt(e.attributes["fg:x"].value) / total_samples);
+        e.attributes.width.value = format_percent(100 * parseInt(e.attributes["fg:w"].value) / total_samples);
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_reset(c[i]);
+    }
+}
+function zoom_child(e, x, zoomed_width_samples) {
+    if (e.tagName == "text") {
+        var parent_x = parseFloat(find_child(e.parentNode, "rect[x]").attributes.x.value);
+        e.attributes.x.value = format_percent(parent_x + (100 * 3 / frames.attributes.width.value));
+    } else if (e.tagName == "rect") {
+        e.attributes.x.value = format_percent(100 * (parseInt(e.attributes["fg:x"].value) - x) / zoomed_width_samples);
+        e.attributes.width.value = format_percent(100 * parseInt(e.attributes["fg:w"].value) / zoomed_width_samples);
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_child(c[i], x, zoomed_width_samples);
+    }
+}
+function zoom_parent(e) {
+    if (e.attributes) {
+        if (e.attributes.x != undefined) {
+            e.attributes.x.value = "0.0%";
+        }
+        if (e.attributes.width != undefined) {
+            e.attributes.width.value = "100.0%";
+        }
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_parent(c[i]);
+    }
+}
+function zoom(node) {
+    var attr = find_child(node, "rect").attributes;
+    var width = parseInt(attr["fg:w"].value);
+    var xmin = parseInt(attr["fg:x"].value);
+    var xmax = xmin + width;
+    var ymin = parseFloat(attr.y.value);
+    unzoombtn.classList.remove("hide");
+    var el = frames.children;
+    var to_update_text = [];
+    for (var i = 0; i < el.length; i++) {
+        var e = el[i];
+        var a = find_child(e, "rect").attributes;
+        var ex = parseInt(a["fg:x"].value);
+        var ew = parseInt(a["fg:w"].value);
+        // Is it an ancestor
+        if (!inverted) {
+            var upstack = parseFloat(a.y.value) > ymin;
+        } else {
+            var upstack = parseFloat(a.y.value) < ymin;
+        }
+        if (upstack) {
+            // Direct ancestor
+            if (ex <= xmin && (ex+ew) >= xmax) {
+                e.classList.add("parent");
+                zoom_parent(e);
+                to_update_text.push(e);
+            }
+            // not in current path
+            else
+                e.classList.add("hide");
+        }
+        // Children maybe
+        else {
+            // no common path
+            if (ex < xmin || ex >= xmax) {
+                e.classList.add("hide");
+            }
+            else {
+                zoom_child(e, xmin, width);
+                to_update_text.push(e);
+            }
+        }
+    }
+    update_text_for_elements(to_update_text);
+}
+function unzoom() {
+    unzoombtn.classList.add("hide");
+    var el = frames.children;
+    for(var i = 0; i < el.length; i++) {
+        el[i].classList.remove("parent");
+        el[i].classList.remove("hide");
+        zoom_reset(el[i]);
+    }
+    update_text_for_elements(el);
+}
+// search
+function reset_search() {
+    var el = document.querySelectorAll("#frames rect");
+    for (var i = 0; i < el.length; i++) {
+        orig_load(el[i], "fill")
+    }
+    var params = get_params();
+    delete params.s;
+    history.replaceState(null, null, parse_params(params));
+}
+function search_prompt() {
+    if (!searching) {
+        var term = prompt("Enter a search term (regexp " +
+            "allowed, eg: ^ext4_)", "");
+        if (term != null) {
+            search(term)
+        }
+    } else {
+        reset_search();
+        searching = 0;
+        searchbtn.classList.remove("show");
+        searchbtn.firstChild.nodeValue = "Search"
+        matchedtxt.classList.add("hide");
+        matchedtxt.firstChild.nodeValue = ""
+    }
+}
+function search(term) {
+    var re = new RegExp(term);
+    var el = frames.children;
+    var matches = new Object();
+    var maxwidth = 0;
+    for (var i = 0; i < el.length; i++) {
+        var e = el[i];
+        // Skip over frames which are either not visible, or below the zoomed-to frame
+        if (e.classList.contains("hide") || e.classList.contains("parent")) {
+            continue;
+        }
+        var func = g_to_func(e);
+        var rect = find_child(e, "rect");
+        if (func == null || rect == null)
+            continue;
+        // Save max width. Only works as we have a root frame
+        var w = parseInt(rect.attributes["fg:w"].value);
+        if (w > maxwidth)
+            maxwidth = w;
+        if (func.match(re)) {
+            // highlight
+            var x = parseInt(rect.attributes["fg:x"].value);
+            orig_save(rect, "fill");
+            rect.attributes.fill.value = searchcolor;
+            // remember matches
+            if (matches[x] == undefined) {
+                matches[x] = w;
+            } else {
+                if (w > matches[x]) {
+                    // overwrite with parent
+                    matches[x] = w;
+                }
+            }
+            searching = 1;
+        }
+    }
+    if (!searching)
+        return;
+    var params = get_params();
+    params.s = term;
+    history.replaceState(null, null, parse_params(params));
+
+    searchbtn.classList.add("show");
+    searchbtn.firstChild.nodeValue = "Reset Search";
+    // calculate percent matched, excluding vertical overlap
+    var count = 0;
+    var lastx = -1;
+    var lastw = 0;
+    var keys = Array();
+    for (k in matches) {
+        if (matches.hasOwnProperty(k))
+            keys.push(k);
+    }
+    // sort the matched frames by their x location
+    // ascending, then width descending
+    keys.sort(function(a, b){
+        return a - b;
+    });
+    // Step through frames saving only the biggest bottom-up frames
+    // thanks to the sort order. This relies on the tree property
+    // where children are always smaller than their parents.
+    for (var k in keys) {
+        var x = parseInt(keys[k]);
+        var w = matches[keys[k]];
+        if (x >= lastx + lastw) {
+            count += w;
+            lastx = x;
+            lastw = w;
+        }
+    }
+    // display matched percent
+    matchedtxt.classList.remove("hide");
+    var pct = 100 * count / maxwidth;
+    if (pct != 100) pct = pct.toFixed(1);
+    matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+}
+function format_percent(n) {
+    return n.toFixed(4) + "%";
+}
+]]></script><rect x="0" y="0" width="100%" height="714" fill="url(#background)"/><text id="title" fill="rgb(0,0,0)" x="50.0000%" y="24.00">py-spy record -o /tmp/profile.svg --pid 1 --duration 60</text><text id="details" fill="rgb(0,0,0)" x="10" y="40.00"> </text><text id="unzoom" class="hide" fill="rgb(0,0,0)" x="10" y="24.00">Reset Zoom</text><text id="search" fill="rgb(0,0,0)" x="1190" y="24.00">Search</text><text id="matched" fill="rgb(0,0,0)" x="1190" y="703.00"> </text><svg id="frames" x="10" width="1180" total_samples="7609"><g><title>_read_from_self (asyncio/selector_events.py:132) (9 samples, 0.12%)</title><rect x="0.1840%" y="292" width="0.1183%" height="15" fill="rgb(227,0,7)" fg:x="14" fg:w="9"/><text x="0.4340%" y="302.50"></text></g><g><title>next_event (h11/_connection.py:481) (9 samples, 0.12%)</title><rect x="0.4206%" y="356" width="0.1183%" height="15" fill="rgb(217,0,24)" fg:x="32" fg:w="9"/><text x="0.6706%" y="366.50"></text></g><g><title>_extract_next_receive_event (h11/_connection.py:423) (9 samples, 0.12%)</title><rect x="0.4206%" y="372" width="0.1183%" height="15" fill="rgb(221,193,54)" fg:x="32" fg:w="9"/><text x="0.6706%" y="382.50"></text></g><g><title>handle_events (uvicorn/protocols/http/h11_impl.py:177) (18 samples, 0.24%)</title><rect x="0.4074%" y="340" width="0.2366%" height="15" fill="rgb(248,212,6)" fg:x="31" fg:w="18"/><text x="0.6574%" y="350.50"></text></g><g><title>next_event (h11/_connection.py:483) (8 samples, 0.11%)</title><rect x="0.5388%" y="356" width="0.1051%" height="15" fill="rgb(208,68,35)" fg:x="41" fg:w="8"/><text x="0.7888%" y="366.50"></text></g><g><title>_read_ready (asyncio/selector_events.py:970) (49 samples, 0.64%)</title><rect x="0.3023%" y="292" width="0.6440%" height="15" fill="rgb(232,128,0)" fg:x="23" fg:w="49"/><text x="0.5523%" y="302.50"></text></g><g><title>_read_ready__data_received (asyncio/selector_events.py:1027) (43 samples, 0.57%)</title><rect x="0.3811%" y="308" width="0.5651%" height="15" fill="rgb(207,160,47)" fg:x="29" fg:w="43"/><text x="0.6311%" y="318.50"></text></g><g><title>data_received (uvicorn/protocols/http/h11_impl.py:172) (41 samples, 0.54%)</title><rect x="0.4074%" y="324" width="0.5388%" height="15" fill="rgb(228,23,34)" fg:x="31" fg:w="41"/><text x="0.6574%" y="334.50"></text></g><g><title>app (fastapi/routing.py:291) (8 samples, 0.11%)</title><rect x="1.1565%" y="500" width="0.1051%" height="15" fill="rgb(218,30,26)" fg:x="88" fg:w="8"/><text x="1.4065%" y="510.50"></text></g><g><title>__aenter__ (anyio/_backends/_asyncio.py:2200) (8 samples, 0.11%)</title><rect x="1.3274%" y="580" width="0.1051%" height="15" fill="rgb(220,122,19)" fg:x="101" fg:w="8"/><text x="1.5774%" y="590.50"></text></g><g><title>acquire (anyio/_backends/_asyncio.py:2261) (8 samples, 0.11%)</title><rect x="1.3274%" y="596" width="0.1051%" height="15" fill="rgb(250,228,42)" fg:x="101" fg:w="8"/><text x="1.5774%" y="606.50"></text></g><g><title>run_sync_in_worker_thread (anyio/_backends/_asyncio.py:2743) (12 samples, 0.16%)</title><rect x="1.3274%" y="564" width="0.1577%" height="15" fill="rgb(240,193,28)" fg:x="101" fg:w="12"/><text x="1.5774%" y="574.50"></text></g><g><title>app (fastapi/routing.py:301) (27 samples, 0.35%)</title><rect x="1.2617%" y="500" width="0.3548%" height="15" fill="rgb(216,20,37)" fg:x="96" fg:w="27"/><text x="1.5117%" y="510.50"></text></g><g><title>run_endpoint_function (fastapi/routing.py:214) (27 samples, 0.35%)</title><rect x="1.2617%" y="516" width="0.3548%" height="15" fill="rgb(206,188,39)" fg:x="96" fg:w="27"/><text x="1.5117%" y="526.50"></text></g><g><title>run_in_threadpool (starlette/concurrency.py:39) (27 samples, 0.35%)</title><rect x="1.2617%" y="532" width="0.3548%" height="15" fill="rgb(217,207,13)" fg:x="96" fg:w="27"/><text x="1.5117%" y="542.50"></text></g><g><title>run_sync (anyio/to_thread.py:65) (26 samples, 0.34%)</title><rect x="1.2748%" y="548" width="0.3417%" height="15" fill="rgb(231,73,38)" fg:x="97" fg:w="26"/><text x="1.5248%" y="558.50"></text></g><g><title>jsonable_encoder (fastapi/encoders.py:281) (18 samples, 0.24%)</title><rect x="1.8268%" y="596" width="0.2366%" height="15" fill="rgb(225,20,46)" fg:x="139" fg:w="18"/><text x="2.0768%" y="606.50"></text></g><g><title>jsonable_encoder (fastapi/encoders.py:289) (20 samples, 0.26%)</title><rect x="2.0633%" y="596" width="0.2628%" height="15" fill="rgb(210,31,41)" fg:x="157" fg:w="20"/><text x="2.3133%" y="606.50"></text></g><g><title>app (fastapi/routing.py:327) (55 samples, 0.72%)</title><rect x="1.6165%" y="500" width="0.7228%" height="15" fill="rgb(221,200,47)" fg:x="123" fg:w="55"/><text x="1.8665%" y="510.50"></text></g><g><title>serialize_response (fastapi/routing.py:201) (55 samples, 0.72%)</title><rect x="1.6165%" y="516" width="0.7228%" height="15" fill="rgb(226,26,5)" fg:x="123" fg:w="55"/><text x="1.8665%" y="526.50"></text></g><g><title>jsonable_encoder (fastapi/encoders.py:289) (52 samples, 0.68%)</title><rect x="1.6559%" y="532" width="0.6834%" height="15" fill="rgb(249,33,26)" fg:x="126" fg:w="52"/><text x="1.9059%" y="542.50"></text></g><g><title>jsonable_encoder (fastapi/encoders.py:303) (52 samples, 0.68%)</title><rect x="1.6559%" y="548" width="0.6834%" height="15" fill="rgb(235,183,28)" fg:x="126" fg:w="52"/><text x="1.9059%" y="558.50"></text></g><g><title>jsonable_encoder (fastapi/encoders.py:289) (52 samples, 0.68%)</title><rect x="1.6559%" y="564" width="0.6834%" height="15" fill="rgb(221,5,38)" fg:x="126" fg:w="52"/><text x="1.9059%" y="574.50"></text></g><g><title>jsonable_encoder (fastapi/encoders.py:303) (49 samples, 0.64%)</title><rect x="1.6954%" y="580" width="0.6440%" height="15" fill="rgb(247,18,42)" fg:x="129" fg:w="49"/><text x="1.9454%" y="590.50"></text></g><g><title>app (starlette/routing.py:73) (109 samples, 1.43%)</title><rect x="1.1040%" y="484" width="1.4325%" height="15" fill="rgb(241,131,45)" fg:x="84" fg:w="109"/><text x="1.3540%" y="494.50"></text></g><g><title>app (fastapi/routing.py:338) (15 samples, 0.20%)</title><rect x="2.3393%" y="500" width="0.1971%" height="15" fill="rgb(249,31,29)" fg:x="178" fg:w="15"/><text x="2.5893%" y="510.50"></text></g><g><title>__init__ (starlette/responses.py:180) (15 samples, 0.20%)</title><rect x="2.3393%" y="516" width="0.1971%" height="15" fill="rgb(225,111,53)" fg:x="178" fg:w="15"/><text x="2.5893%" y="526.50"></text></g><g><title>__init__ (starlette/responses.py:43) (13 samples, 0.17%)</title><rect x="2.3656%" y="532" width="0.1709%" height="15" fill="rgb(238,160,17)" fg:x="180" fg:w="13"/><text x="2.6156%" y="542.50"></text></g><g><title>render (starlette/responses.py:183) (13 samples, 0.17%)</title><rect x="2.3656%" y="548" width="0.1709%" height="15" fill="rgb(214,148,48)" fg:x="180" fg:w="13"/><text x="2.6156%" y="558.50"></text></g><g><title>dumps (json/__init__.py:238) (13 samples, 0.17%)</title><rect x="2.3656%" y="564" width="0.1709%" height="15" fill="rgb(232,36,49)" fg:x="180" fg:w="13"/><text x="2.6156%" y="574.50"></text></g><g><title>encode (json/encoder.py:200) (13 samples, 0.17%)</title><rect x="2.3656%" y="580" width="0.1709%" height="15" fill="rgb(209,103,24)" fg:x="180" fg:w="13"/><text x="2.6156%" y="590.50"></text></g><g><title>iterencode (json/encoder.py:258) (12 samples, 0.16%)</title><rect x="2.3788%" y="596" width="0.1577%" height="15" fill="rgb(229,88,8)" fg:x="181" fg:w="12"/><text x="2.6288%" y="606.50"></text></g><g><title>send (uvicorn/protocols/http/h11_impl.py:473) (43 samples, 0.57%)</title><rect x="2.5759%" y="564" width="0.5651%" height="15" fill="rgb(213,181,19)" fg:x="196" fg:w="43"/><text x="2.8259%" y="574.50"></text></g><g><title>info (logging/__init__.py:1539) (42 samples, 0.55%)</title><rect x="2.5890%" y="580" width="0.5520%" height="15" fill="rgb(254,191,54)" fg:x="197" fg:w="42"/><text x="2.8390%" y="590.50"></text></g><g><title>_log (logging/__init__.py:1684) (34 samples, 0.45%)</title><rect x="2.6942%" y="596" width="0.4468%" height="15" fill="rgb(241,83,37)" fg:x="205" fg:w="34"/><text x="2.9442%" y="606.50"></text></g><g><title>handle (logging/__init__.py:1700) (34 samples, 0.45%)</title><rect x="2.6942%" y="612" width="0.4468%" height="15" fill="rgb(233,36,39)" fg:x="205" fg:w="34"/><text x="2.9442%" y="622.50"></text></g><g><title>callHandlers (logging/__init__.py:1762) (34 samples, 0.45%)</title><rect x="2.6942%" y="628" width="0.4468%" height="15" fill="rgb(226,3,54)" fg:x="205" fg:w="34"/><text x="2.9442%" y="638.50"></text></g><g><title>handle (logging/__init__.py:1028) (34 samples, 0.45%)</title><rect x="2.6942%" y="644" width="0.4468%" height="15" fill="rgb(245,192,40)" fg:x="205" fg:w="34"/><text x="2.9442%" y="654.50"></text></g><g><title>emit (logging/__init__.py:1164) (32 samples, 0.42%)</title><rect x="2.7205%" y="660" width="0.4206%" height="15" fill="rgb(238,167,29)" fg:x="207" fg:w="32"/><text x="2.9705%" y="670.50"></text></g><g><title>flush (logging/__init__.py:1144) (32 samples, 0.42%)</title><rect x="2.7205%" y="676" width="0.4206%" height="15" fill="rgb(232,182,51)" fg:x="207" fg:w="32"/><text x="2.9705%" y="686.50"></text></g><g><title>send (uvicorn/protocols/http/h11_impl.py:484) (11 samples, 0.14%)</title><rect x="3.1542%" y="564" width="0.1446%" height="15" fill="rgb(231,60,39)" fg:x="240" fg:w="11"/><text x="3.4042%" y="574.50"></text></g><g><title>__init__ (h11/_events.py:151) (9 samples, 0.12%)</title><rect x="3.1804%" y="580" width="0.1183%" height="15" fill="rgb(208,69,12)" fg:x="242" fg:w="9"/><text x="3.4304%" y="590.50"></text></g><g><title>__call__ (starlette/responses.py:148) (88 samples, 1.16%)</title><rect x="2.5365%" y="500" width="1.1565%" height="15" fill="rgb(235,93,37)" fg:x="193" fg:w="88"/><text x="2.7865%" y="510.50"></text></g><g><title>sender (starlette/_exception_handler.py:39) (86 samples, 1.13%)</title><rect x="2.5628%" y="516" width="1.1302%" height="15" fill="rgb(213,116,39)" fg:x="195" fg:w="86"/><text x="2.8128%" y="526.50"></text></g><g><title>sender (starlette/_exception_handler.py:39) (85 samples, 1.12%)</title><rect x="2.5759%" y="532" width="1.1171%" height="15" fill="rgb(222,207,29)" fg:x="196" fg:w="85"/><text x="2.8259%" y="542.50"></text></g><g><title>_send (starlette/middleware/errors.py:162) (85 samples, 1.12%)</title><rect x="2.5759%" y="548" width="1.1171%" height="15" fill="rgb(206,96,30)" fg:x="196" fg:w="85"/><text x="2.8259%" y="558.50"></text></g><g><title>send (uvicorn/protocols/http/h11_impl.py:486) (25 samples, 0.33%)</title><rect x="3.3644%" y="564" width="0.3286%" height="15" fill="rgb(218,138,4)" fg:x="256" fg:w="25"/><text x="3.6144%" y="574.50"></text></g><g><title>write (asyncio/selector_events.py:1075) (25 samples, 0.33%)</title><rect x="3.3644%" y="580" width="0.3286%" height="15" fill="rgb(250,191,14)" fg:x="256" fg:w="25"/><text x="3.6144%" y="590.50"></text></g><g><title>send (uvicorn/protocols/http/h11_impl.py:500) (11 samples, 0.14%)</title><rect x="3.7324%" y="564" width="0.1446%" height="15" fill="rgb(239,60,40)" fg:x="284" fg:w="11"/><text x="3.9824%" y="574.50"></text></g><g><title>send (uvicorn/protocols/http/h11_impl.py:501) (21 samples, 0.28%)</title><rect x="3.8770%" y="564" width="0.2760%" height="15" fill="rgb(206,27,48)" fg:x="295" fg:w="21"/><text x="4.1270%" y="574.50"></text></g><g><title>write (asyncio/selector_events.py:1075) (21 samples, 0.28%)</title><rect x="3.8770%" y="580" width="0.2760%" height="15" fill="rgb(225,35,8)" fg:x="295" fg:w="21"/><text x="4.1270%" y="590.50"></text></g><g><title>run_asgi (uvicorn/protocols/http/h11_impl.py:403) (244 samples, 3.21%)</title><rect x="0.9594%" y="292" width="3.2067%" height="15" fill="rgb(250,213,24)" fg:x="73" fg:w="244"/><text x="1.2094%" y="302.50">run..</text></g><g><title>__call__ (uvicorn/middleware/proxy_headers.py:60) (239 samples, 3.14%)</title><rect x="1.0251%" y="308" width="3.1410%" height="15" fill="rgb(247,123,22)" fg:x="78" fg:w="239"/><text x="1.2751%" y="318.50">__c..</text></g><g><title>__call__ (fastapi/applications.py:1054) (239 samples, 3.14%)</title><rect x="1.0251%" y="324" width="3.1410%" height="15" fill="rgb(231,138,38)" fg:x="78" fg:w="239"/><text x="1.2751%" y="334.50">__c..</text></g><g><title>__call__ (starlette/applications.py:113) (239 samples, 3.14%)</title><rect x="1.0251%" y="340" width="3.1410%" height="15" fill="rgb(231,145,46)" fg:x="78" fg:w="239"/><text x="1.2751%" y="350.50">__c..</text></g><g><title>__call__ (starlette/middleware/errors.py:165) (238 samples, 3.13%)</title><rect x="1.0382%" y="356" width="3.1279%" height="15" fill="rgb(251,118,11)" fg:x="79" fg:w="238"/><text x="1.2882%" y="366.50">__c..</text></g><g><title>__call__ (starlette/middleware/exceptions.py:62) (238 samples, 3.13%)</title><rect x="1.0382%" y="372" width="3.1279%" height="15" fill="rgb(217,147,25)" fg:x="79" fg:w="238"/><text x="1.2882%" y="382.50">__c..</text></g><g><title>wrapped_app (starlette/_exception_handler.py:42) (237 samples, 3.11%)</title><rect x="1.0514%" y="388" width="3.1147%" height="15" fill="rgb(247,81,37)" fg:x="80" fg:w="237"/><text x="1.3014%" y="398.50">wra..</text></g><g><title>__call__ (starlette/routing.py:715) (237 samples, 3.11%)</title><rect x="1.0514%" y="404" width="3.1147%" height="15" fill="rgb(209,12,38)" fg:x="80" fg:w="237"/><text x="1.3014%" y="414.50">__c..</text></g><g><title>app (starlette/routing.py:735) (235 samples, 3.09%)</title><rect x="1.0777%" y="420" width="3.0884%" height="15" fill="rgb(227,1,9)" fg:x="82" fg:w="235"/><text x="1.3277%" y="430.50">app..</text></g><g><title>handle (starlette/routing.py:288) (235 samples, 3.09%)</title><rect x="1.0777%" y="436" width="3.0884%" height="15" fill="rgb(248,47,43)" fg:x="82" fg:w="235"/><text x="1.3277%" y="446.50">han..</text></g><g><title>app (starlette/routing.py:76) (234 samples, 3.08%)</title><rect x="1.0908%" y="452" width="3.0753%" height="15" fill="rgb(221,10,30)" fg:x="83" fg:w="234"/><text x="1.3408%" y="462.50">app..</text></g><g><title>wrapped_app (starlette/_exception_handler.py:42) (233 samples, 3.06%)</title><rect x="1.1040%" y="468" width="3.0622%" height="15" fill="rgb(210,229,1)" fg:x="84" fg:w="233"/><text x="1.3540%" y="478.50">wra..</text></g><g><title>app (starlette/routing.py:74) (124 samples, 1.63%)</title><rect x="2.5365%" y="484" width="1.6296%" height="15" fill="rgb(222,148,37)" fg:x="193" fg:w="124"/><text x="2.7865%" y="494.50"></text></g><g><title>__call__ (starlette/responses.py:155) (36 samples, 0.47%)</title><rect x="3.6930%" y="500" width="0.4731%" height="15" fill="rgb(234,67,33)" fg:x="281" fg:w="36"/><text x="3.9430%" y="510.50"></text></g><g><title>sender (starlette/_exception_handler.py:39) (33 samples, 0.43%)</title><rect x="3.7324%" y="516" width="0.4337%" height="15" fill="rgb(247,98,35)" fg:x="284" fg:w="33"/><text x="3.9824%" y="526.50"></text></g><g><title>sender (starlette/_exception_handler.py:39) (33 samples, 0.43%)</title><rect x="3.7324%" y="532" width="0.4337%" height="15" fill="rgb(247,138,52)" fg:x="284" fg:w="33"/><text x="3.9824%" y="542.50"></text></g><g><title>_send (starlette/middleware/errors.py:162) (33 samples, 0.43%)</title><rect x="3.7324%" y="548" width="0.4337%" height="15" fill="rgb(213,79,30)" fg:x="284" fg:w="33"/><text x="3.9824%" y="558.50"></text></g><g><title>_run_once (asyncio/base_events.py:1999) (312 samples, 4.10%)</title><rect x="0.0789%" y="260" width="4.1004%" height="15" fill="rgb(246,177,23)" fg:x="6" fg:w="312"/><text x="0.3289%" y="270.50">_run..</text></g><g><title>_run (asyncio/events.py:88) (312 samples, 4.10%)</title><rect x="0.0789%" y="276" width="4.1004%" height="15" fill="rgb(230,62,27)" fg:x="6" fg:w="312"/><text x="0.3289%" y="286.50">_run..</text></g><g><title>&lt;module&gt; (uvicorn:8) (319 samples, 4.19%)</title><rect x="0.0000%" y="68" width="4.1924%" height="15" fill="rgb(216,154,8)" fg:x="0" fg:w="319"/><text x="0.2500%" y="78.50">&lt;modu..</text></g><g><title>__call__ (click/core.py:1653) (319 samples, 4.19%)</title><rect x="0.0000%" y="84" width="4.1924%" height="15" fill="rgb(244,35,45)" fg:x="0" fg:w="319"/><text x="0.2500%" y="94.50">__cal..</text></g><g><title>main (click/core.py:1560) (319 samples, 4.19%)</title><rect x="0.0000%" y="100" width="4.1924%" height="15" fill="rgb(251,115,12)" fg:x="0" fg:w="319"/><text x="0.2500%" y="110.50">main ..</text></g><g><title>invoke (click/core.py:1414) (319 samples, 4.19%)</title><rect x="0.0000%" y="116" width="4.1924%" height="15" fill="rgb(240,54,50)" fg:x="0" fg:w="319"/><text x="0.2500%" y="126.50">invok..</text></g><g><title>invoke (click/core.py:911) (319 samples, 4.19%)</title><rect x="0.0000%" y="132" width="4.1924%" height="15" fill="rgb(233,84,52)" fg:x="0" fg:w="319"/><text x="0.2500%" y="142.50">invok..</text></g><g><title>main (uvicorn/main.py:459) (319 samples, 4.19%)</title><rect x="0.0000%" y="148" width="4.1924%" height="15" fill="rgb(207,117,47)" fg:x="0" fg:w="319"/><text x="0.2500%" y="158.50">main ..</text></g><g><title>run (uvicorn/main.py:579) (319 samples, 4.19%)</title><rect x="0.0000%" y="164" width="4.1924%" height="15" fill="rgb(249,43,39)" fg:x="0" fg:w="319"/><text x="0.2500%" y="174.50">run (..</text></g><g><title>run (uvicorn/server.py:66) (319 samples, 4.19%)</title><rect x="0.0000%" y="180" width="4.1924%" height="15" fill="rgb(209,38,44)" fg:x="0" fg:w="319"/><text x="0.2500%" y="190.50">run (..</text></g><g><title>run (asyncio/runners.py:195) (319 samples, 4.19%)</title><rect x="0.0000%" y="196" width="4.1924%" height="15" fill="rgb(236,212,23)" fg:x="0" fg:w="319"/><text x="0.2500%" y="206.50">run (..</text></g><g><title>run (asyncio/runners.py:118) (319 samples, 4.19%)</title><rect x="0.0000%" y="212" width="4.1924%" height="15" fill="rgb(242,79,21)" fg:x="0" fg:w="319"/><text x="0.2500%" y="222.50">run (..</text></g><g><title>run_until_complete (asyncio/base_events.py:678) (319 samples, 4.19%)</title><rect x="0.0000%" y="228" width="4.1924%" height="15" fill="rgb(211,96,35)" fg:x="0" fg:w="319"/><text x="0.2500%" y="238.50">run_u..</text></g><g><title>run_forever (asyncio/base_events.py:645) (319 samples, 4.19%)</title><rect x="0.0000%" y="244" width="4.1924%" height="15" fill="rgb(253,215,40)" fg:x="0" fg:w="319"/><text x="0.2500%" y="254.50">run_f..</text></g><g><title>_exec_command (psycopg/_connection_base.py:474) (10 samples, 0.13%)</title><rect x="4.8101%" y="324" width="0.1314%" height="15" fill="rgb(211,81,21)" fg:x="366" fg:w="10"/><text x="5.0601%" y="334.50"></text></g><g><title>_rollback_gen (psycopg/_connection_base.py:617) (18 samples, 0.24%)</title><rect x="4.7970%" y="308" width="0.2366%" height="15" fill="rgb(208,190,38)" fg:x="365" fg:w="18"/><text x="5.0470%" y="318.50"></text></g><g><title>close (sqlalchemy/engine/base.py:1304) (28 samples, 0.37%)</title><rect x="4.6787%" y="164" width="0.3680%" height="15" fill="rgb(235,213,38)" fg:x="356" fg:w="28"/><text x="4.9287%" y="174.50"></text></g><g><title>close (sqlalchemy/engine/base.py:2585) (28 samples, 0.37%)</title><rect x="4.6787%" y="180" width="0.3680%" height="15" fill="rgb(237,122,38)" fg:x="356" fg:w="28"/><text x="4.9287%" y="190.50"></text></g><g><title>_do_close (sqlalchemy/engine/base.py:2723) (28 samples, 0.37%)</title><rect x="4.6787%" y="196" width="0.3680%" height="15" fill="rgb(244,218,35)" fg:x="356" fg:w="28"/><text x="4.9287%" y="206.50"></text></g><g><title>_close_impl (sqlalchemy/engine/base.py:2709) (28 samples, 0.37%)</title><rect x="4.6787%" y="212" width="0.3680%" height="15" fill="rgb(240,68,47)" fg:x="356" fg:w="28"/><text x="4.9287%" y="222.50"></text></g><g><title>_connection_rollback_impl (sqlalchemy/engine/base.py:2701) (28 samples, 0.37%)</title><rect x="4.6787%" y="228" width="0.3680%" height="15" fill="rgb(210,16,53)" fg:x="356" fg:w="28"/><text x="4.9287%" y="238.50"></text></g><g><title>_rollback_impl (sqlalchemy/engine/base.py:1184) (28 samples, 0.37%)</title><rect x="4.6787%" y="244" width="0.3680%" height="15" fill="rgb(235,124,12)" fg:x="356" fg:w="28"/><text x="4.9287%" y="254.50"></text></g><g><title>do_rollback (sqlalchemy/engine/default.py:951) (28 samples, 0.37%)</title><rect x="4.6787%" y="260" width="0.3680%" height="15" fill="rgb(224,169,11)" fg:x="356" fg:w="28"/><text x="4.9287%" y="270.50"></text></g><g><title>rollback (psycopg/connection.py:314) (28 samples, 0.37%)</title><rect x="4.6787%" y="276" width="0.3680%" height="15" fill="rgb(250,166,2)" fg:x="356" fg:w="28"/><text x="4.9287%" y="286.50"></text></g><g><title>wait (psycopg/connection.py:495) (27 samples, 0.35%)</title><rect x="4.6918%" y="292" width="0.3548%" height="15" fill="rgb(242,216,29)" fg:x="357" fg:w="27"/><text x="4.9418%" y="302.50"></text></g><g><title>load_db_flights (common/db.py:59) (29 samples, 0.38%)</title><rect x="4.6787%" y="132" width="0.3811%" height="15" fill="rgb(230,116,27)" fg:x="356" fg:w="29"/><text x="4.9287%" y="142.50"></text></g><g><title>__exit__ (sqlalchemy/engine/base.py:269) (29 samples, 0.38%)</title><rect x="4.6787%" y="148" width="0.3811%" height="15" fill="rgb(228,99,48)" fg:x="356" fg:w="29"/><text x="4.9287%" y="158.50"></text></g><g><title>_exec_command (psycopg/_connection_base.py:474) (12 samples, 0.16%)</title><rect x="5.8878%" y="324" width="0.1577%" height="15" fill="rgb(253,11,6)" fg:x="448" fg:w="12"/><text x="6.1378%" y="334.50"></text></g><g><title>_execute_gen (psycopg/_cursor_base.py:204) (19 samples, 0.25%)</title><rect x="5.8878%" y="276" width="0.2497%" height="15" fill="rgb(247,143,39)" fg:x="448" fg:w="19"/><text x="6.1378%" y="286.50"></text></g><g><title>_start_query (psycopg/_cursor_base.py:387) (19 samples, 0.25%)</title><rect x="5.8878%" y="292" width="0.2497%" height="15" fill="rgb(236,97,10)" fg:x="448" fg:w="19"/><text x="6.1378%" y="302.50"></text></g><g><title>_start_query (psycopg/_connection_base.py:553) (19 samples, 0.25%)</title><rect x="5.8878%" y="308" width="0.2497%" height="15" fill="rgb(233,208,19)" fg:x="448" fg:w="19"/><text x="6.1378%" y="318.50"></text></g><g><title>_maybe_prepare_gen (psycopg/_cursor_base.py:286) (9 samples, 0.12%)</title><rect x="6.1506%" y="292" width="0.1183%" height="15" fill="rgb(216,164,2)" fg:x="468" fg:w="9"/><text x="6.4006%" y="302.50"></text></g><g><title>_execute_send (psycopg/_cursor_base.py:449) (9 samples, 0.12%)</title><rect x="6.1506%" y="308" width="0.1183%" height="15" fill="rgb(220,129,5)" fg:x="468" fg:w="9"/><text x="6.4006%" y="318.50"></text></g><g><title>_maybe_prepare_gen (psycopg/_cursor_base.py:312) (17 samples, 0.22%)</title><rect x="6.2689%" y="292" width="0.2234%" height="15" fill="rgb(242,17,10)" fg:x="477" fg:w="17"/><text x="6.5189%" y="302.50"></text></g><g><title>load_db_flights (common/db.py:60) (110 samples, 1.45%)</title><rect x="5.0598%" y="132" width="1.4457%" height="15" fill="rgb(242,107,0)" fg:x="385" fg:w="110"/><text x="5.3098%" y="142.50"></text></g><g><title>execute (sqlalchemy/engine/base.py:1494) (110 samples, 1.45%)</title><rect x="5.0598%" y="148" width="1.4457%" height="15" fill="rgb(251,28,31)" fg:x="385" fg:w="110"/><text x="5.3098%" y="158.50"></text></g><g><title>_execute_on_connection (sqlalchemy/sql/elements.py:534) (110 samples, 1.45%)</title><rect x="5.0598%" y="164" width="1.4457%" height="15" fill="rgb(233,223,10)" fg:x="385" fg:w="110"/><text x="5.3098%" y="174.50"></text></g><g><title>_execute_clauseelement (sqlalchemy/engine/base.py:1714) (110 samples, 1.45%)</title><rect x="5.0598%" y="180" width="1.4457%" height="15" fill="rgb(215,21,27)" fg:x="385" fg:w="110"/><text x="5.3098%" y="190.50"></text></g><g><title>_execute_context (sqlalchemy/engine/base.py:1868) (110 samples, 1.45%)</title><rect x="5.0598%" y="196" width="1.4457%" height="15" fill="rgb(232,23,21)" fg:x="385" fg:w="110"/><text x="5.3098%" y="206.50"></text></g><g><title>_exec_single_context (sqlalchemy/engine/base.py:1977) (110 samples, 1.45%)</title><rect x="5.0598%" y="212" width="1.4457%" height="15" fill="rgb(244,5,23)" fg:x="385" fg:w="110"/><text x="5.3098%" y="222.50"></text></g><g><title>do_execute (sqlalchemy/engine/default.py:1192) (110 samples, 1.45%)</title><rect x="5.0598%" y="228" width="1.4457%" height="15" fill="rgb(226,81,46)" fg:x="385" fg:w="110"/><text x="5.3098%" y="238.50"></text></g><g><title>execute (psycopg/cursor.py:113) (110 samples, 1.45%)</title><rect x="5.0598%" y="244" width="1.4457%" height="15" fill="rgb(247,70,30)" fg:x="385" fg:w="110"/><text x="5.3098%" y="254.50"></text></g><g><title>wait (psycopg/connection.py:495) (110 samples, 1.45%)</title><rect x="5.0598%" y="260" width="1.4457%" height="15" fill="rgb(212,68,19)" fg:x="385" fg:w="110"/><text x="5.3098%" y="270.50"></text></g><g><title>_execute_gen (psycopg/_cursor_base.py:206) (27 samples, 0.35%)</title><rect x="6.1506%" y="276" width="0.3548%" height="15" fill="rgb(240,187,13)" fg:x="468" fg:w="27"/><text x="6.4006%" y="286.50"></text></g><g><title>fetchone (psycopg/cursor.py:248) (9 samples, 0.12%)</title><rect x="7.2546%" y="180" width="0.1183%" height="15" fill="rgb(223,113,26)" fg:x="552" fg:w="9"/><text x="7.5046%" y="190.50"></text></g><g><title>fetchone (psycopg/cursor.py:250) (54 samples, 0.71%)</title><rect x="7.4254%" y="180" width="0.7097%" height="15" fill="rgb(206,192,2)" fg:x="565" fg:w="54"/><text x="7.6754%" y="190.50"></text></g><g><title>_fetchiter_impl (sqlalchemy/engine/cursor.py:2368) (80 samples, 1.05%)</title><rect x="7.0969%" y="148" width="1.0514%" height="15" fill="rgb(241,108,4)" fg:x="540" fg:w="80"/><text x="7.3469%" y="158.50"></text></g><g><title>fetchone (sqlalchemy/engine/cursor.py:1284) (73 samples, 0.96%)</title><rect x="7.1889%" y="164" width="0.9594%" height="15" fill="rgb(247,173,49)" fg:x="547" fg:w="73"/><text x="7.4389%" y="174.50"></text></g><g><title>load_db_flights (common/db.py:62) (127 samples, 1.67%)</title><rect x="6.5055%" y="132" width="1.6691%" height="15" fill="rgb(224,114,35)" fg:x="495" fg:w="127"/><text x="6.7555%" y="142.50"></text></g><g><title>keys (sqlalchemy/engine/row.py:384) (41 samples, 0.54%)</title><rect x="9.9882%" y="148" width="0.5388%" height="15" fill="rgb(245,159,27)" fg:x="760" fg:w="41"/><text x="10.2382%" y="158.50"></text></g><g><title>load_db_flights (common/db.py:63) (253 samples, 3.33%)</title><rect x="8.1745%" y="132" width="3.3250%" height="15" fill="rgb(245,172,44)" fg:x="622" fg:w="253"/><text x="8.4245%" y="142.50">loa..</text></g><g><title>keys (sqlalchemy/engine/row.py:390) (74 samples, 0.97%)</title><rect x="10.5270%" y="148" width="0.9725%" height="15" fill="rgb(236,23,11)" fg:x="801" fg:w="74"/><text x="10.7770%" y="158.50"></text></g><g><title>keys (sqlalchemy/engine/result.py:107) (52 samples, 0.68%)</title><rect x="10.8161%" y="164" width="0.6834%" height="15" fill="rgb(205,117,38)" fg:x="823" fg:w="52"/><text x="11.0661%" y="174.50"></text></g><g><title>__init__ (sqlalchemy/engine/result.py:220) (39 samples, 0.51%)</title><rect x="10.9870%" y="180" width="0.5126%" height="15" fill="rgb(237,72,25)" fg:x="836" fg:w="39"/><text x="11.2370%" y="190.50"></text></g><g><title>search (search/app.py:102) (525 samples, 6.90%)</title><rect x="4.6524%" y="116" width="6.8997%" height="15" fill="rgb(244,70,9)" fg:x="354" fg:w="525"/><text x="4.9024%" y="126.50">search (s..</text></g><g><title>get (queue.py:165) (8 samples, 0.11%)</title><rect x="11.5784%" y="164" width="0.1051%" height="15" fill="rgb(217,125,39)" fg:x="881" fg:w="8"/><text x="11.8284%" y="174.50"></text></g><g><title>_close_pool_connections (urllib3/connectionpool.py:1207) (10 samples, 0.13%)</title><rect x="11.5784%" y="148" width="0.1314%" height="15" fill="rgb(235,36,10)" fg:x="881" fg:w="10"/><text x="11.8284%" y="158.50"></text></g><g><title>close (http/client.py:1070) (80 samples, 1.05%)</title><rect x="11.7098%" y="180" width="1.0514%" height="15" fill="rgb(251,123,47)" fg:x="891" fg:w="80"/><text x="11.9598%" y="190.50"></text></g><g><title>close (socket.py:505) (80 samples, 1.05%)</title><rect x="11.7098%" y="196" width="1.0514%" height="15" fill="rgb(221,13,13)" fg:x="891" fg:w="80"/><text x="11.9598%" y="206.50"></text></g><g><title>_real_close (socket.py:499) (80 samples, 1.05%)</title><rect x="11.7098%" y="212" width="1.0514%" height="15" fill="rgb(238,131,9)" fg:x="891" fg:w="80"/><text x="11.9598%" y="222.50"></text></g><g><title>__call__ (weakref.py:590) (92 samples, 1.21%)</title><rect x="11.5784%" y="132" width="1.2091%" height="15" fill="rgb(211,50,8)" fg:x="881" fg:w="92"/><text x="11.8284%" y="142.50"></text></g><g><title>_close_pool_connections (urllib3/connectionpool.py:1209) (82 samples, 1.08%)</title><rect x="11.7098%" y="148" width="1.0777%" height="15" fill="rgb(245,182,24)" fg:x="891" fg:w="82"/><text x="11.9598%" y="158.50"></text></g><g><title>close (urllib3/connection.py:444) (82 samples, 1.08%)</title><rect x="11.7098%" y="164" width="1.0777%" height="15" fill="rgb(242,14,37)" fg:x="891" fg:w="82"/><text x="11.9598%" y="174.50"></text></g><g><title>exists (&lt;frozen genericpath&gt;:19) (24 samples, 0.32%)</title><rect x="12.9583%" y="228" width="0.3154%" height="15" fill="rgb(246,228,12)" fg:x="986" fg:w="24"/><text x="13.2083%" y="238.50"></text></g><g><title>prepare_request (requests/sessions.py:481) (32 samples, 0.42%)</title><rect x="12.8663%" y="196" width="0.4206%" height="15" fill="rgb(213,55,15)" fg:x="979" fg:w="32"/><text x="13.1163%" y="206.50"></text></g><g><title>get_netrc_auth (requests/utils.py:223) (28 samples, 0.37%)</title><rect x="12.9189%" y="212" width="0.3680%" height="15" fill="rgb(209,9,3)" fg:x="983" fg:w="28"/><text x="13.1689%" y="222.50"></text></g><g><title>prepare_request (requests/sessions.py:484) (18 samples, 0.24%)</title><rect x="13.2869%" y="196" width="0.2366%" height="15" fill="rgb(230,59,30)" fg:x="1011" fg:w="18"/><text x="13.5369%" y="206.50"></text></g><g><title>request (requests/sessions.py:575) (56 samples, 0.74%)</title><rect x="12.8663%" y="180" width="0.7360%" height="15" fill="rgb(209,121,21)" fg:x="979" fg:w="56"/><text x="13.1163%" y="190.50"></text></g><g><title>merge_environment_settings (requests/sessions.py:760) (9 samples, 0.12%)</title><rect x="13.6023%" y="196" width="0.1183%" height="15" fill="rgb(220,109,13)" fg:x="1035" fg:w="9"/><text x="13.8523%" y="206.50"></text></g><g><title>get_environ_proxies (requests/utils.py:822) (9 samples, 0.12%)</title><rect x="13.6023%" y="212" width="0.1183%" height="15" fill="rgb(232,18,1)" fg:x="1035" fg:w="9"/><text x="13.8523%" y="222.50"></text></g><g><title>request (requests/sessions.py:579) (10 samples, 0.13%)</title><rect x="13.6023%" y="180" width="0.1314%" height="15" fill="rgb(215,41,42)" fg:x="1035" fg:w="10"/><text x="13.8523%" y="190.50"></text></g><g><title>__init__ (urllib3/connectionpool.py:216) (8 samples, 0.11%)</title><rect x="13.8520%" y="308" width="0.1051%" height="15" fill="rgb(224,123,36)" fg:x="1054" fg:w="8"/><text x="14.1020%" y="318.50"></text></g><g><title>send (requests/adapters.py:610) (16 samples, 0.21%)</title><rect x="13.7600%" y="212" width="0.2103%" height="15" fill="rgb(240,125,3)" fg:x="1047" fg:w="16"/><text x="14.0100%" y="222.50"></text></g><g><title>get_connection_with_tls_context (requests/adapters.py:466) (15 samples, 0.20%)</title><rect x="13.7732%" y="228" width="0.1971%" height="15" fill="rgb(205,98,50)" fg:x="1048" fg:w="15"/><text x="14.0232%" y="238.50"></text></g><g><title>connection_from_host (urllib3/poolmanager.py:319) (14 samples, 0.18%)</title><rect x="13.7863%" y="244" width="0.1840%" height="15" fill="rgb(205,185,37)" fg:x="1049" fg:w="14"/><text x="14.0363%" y="254.50"></text></g><g><title>connection_from_context (urllib3/poolmanager.py:344) (13 samples, 0.17%)</title><rect x="13.7994%" y="260" width="0.1709%" height="15" fill="rgb(238,207,15)" fg:x="1050" fg:w="13"/><text x="14.0494%" y="270.50"></text></g><g><title>connection_from_pool_key (urllib3/poolmanager.py:367) (13 samples, 0.17%)</title><rect x="13.7994%" y="276" width="0.1709%" height="15" fill="rgb(213,199,42)" fg:x="1050" fg:w="13"/><text x="14.0494%" y="286.50"></text></g><g><title>_new_pool (urllib3/poolmanager.py:281) (9 samples, 0.12%)</title><rect x="13.8520%" y="292" width="0.1183%" height="15" fill="rgb(235,201,11)" fg:x="1054" fg:w="9"/><text x="14.1020%" y="302.50"></text></g><g><title>getaddrinfo (socket.py:978) (156 samples, 2.05%)</title><rect x="14.1806%" y="372" width="2.0502%" height="15" fill="rgb(207,46,11)" fg:x="1079" fg:w="156"/><text x="14.4306%" y="382.50">g..</text></g><g><title>create_connection (urllib3/util/connection.py:60) (157 samples, 2.06%)</title><rect x="14.1806%" y="356" width="2.0633%" height="15" fill="rgb(241,35,35)" fg:x="1079" fg:w="157"/><text x="14.4306%" y="366.50">c..</text></g><g><title>create_connection (urllib3/util/connection.py:64) (9 samples, 0.12%)</title><rect x="16.2439%" y="356" width="0.1183%" height="15" fill="rgb(243,32,47)" fg:x="1236" fg:w="9"/><text x="16.4939%" y="366.50"></text></g><g><title>__init__ (socket.py:233) (9 samples, 0.12%)</title><rect x="16.2439%" y="372" width="0.1183%" height="15" fill="rgb(247,202,23)" fg:x="1236" fg:w="9"/><text x="16.4939%" y="382.50"></text></g><g><title>send (http/client.py:1085) (201 samples, 2.64%)</title><rect x="14.1280%" y="308" width="2.6416%" height="15" fill="rgb(219,102,11)" fg:x="1075" fg:w="201"/><text x="14.3780%" y="318.50">se..</text></g><g><title>connect (urllib3/connection.py:398) (201 samples, 2.64%)</title><rect x="14.1280%" y="324" width="2.6416%" height="15" fill="rgb(243,110,44)" fg:x="1075" fg:w="201"/><text x="14.3780%" y="334.50">co..</text></g><g><title>_new_conn (urllib3/connection.py:239) (201 samples, 2.64%)</title><rect x="14.1280%" y="340" width="2.6416%" height="15" fill="rgb(222,74,54)" fg:x="1075" fg:w="201"/><text x="14.3780%" y="350.50">_n..</text></g><g><title>create_connection (urllib3/util/connection.py:73) (30 samples, 0.39%)</title><rect x="16.3753%" y="356" width="0.3943%" height="15" fill="rgb(216,99,12)" fg:x="1246" fg:w="30"/><text x="16.6253%" y="366.50"></text></g><g><title>_make_request (urllib3/connectionpool.py:499) (216 samples, 2.84%)</title><rect x="14.0754%" y="244" width="2.8387%" height="15" fill="rgb(226,22,26)" fg:x="1071" fg:w="216"/><text x="14.3254%" y="254.50">_m..</text></g><g><title>request (urllib3/connection.py:567) (213 samples, 2.80%)</title><rect x="14.1149%" y="260" width="2.7993%" height="15" fill="rgb(217,163,10)" fg:x="1074" fg:w="213"/><text x="14.3649%" y="270.50">re..</text></g><g><title>endheaders (http/client.py:1381) (213 samples, 2.80%)</title><rect x="14.1149%" y="276" width="2.7993%" height="15" fill="rgb(213,25,53)" fg:x="1074" fg:w="213"/><text x="14.3649%" y="286.50">en..</text></g><g><title>_send_output (http/client.py:1141) (212 samples, 2.79%)</title><rect x="14.1280%" y="292" width="2.7862%" height="15" fill="rgb(252,105,26)" fg:x="1075" fg:w="212"/><text x="14.3780%" y="302.50">_s..</text></g><g><title>send (http/client.py:1105) (9 samples, 0.12%)</title><rect x="16.7959%" y="308" width="0.1183%" height="15" fill="rgb(220,39,43)" fg:x="1278" fg:w="9"/><text x="17.0459%" y="318.50"></text></g><g><title>begin (http/client.py:343) (4,995 samples, 65.65%)</title><rect x="16.9536%" y="292" width="65.6459%" height="15" fill="rgb(229,68,48)" fg:x="1290" fg:w="4995"/><text x="17.2036%" y="302.50">begin (http/client.py:343)</text></g><g><title>_read_status (http/client.py:304) (4,995 samples, 65.65%)</title><rect x="16.9536%" y="308" width="65.6459%" height="15" fill="rgb(252,8,32)" fg:x="1290" fg:w="4995"/><text x="17.2036%" y="318.50">_read_status (http/client.py:304)</text></g><g><title>readinto (socket.py:720) (4,994 samples, 65.63%)</title><rect x="16.9667%" y="324" width="65.6328%" height="15" fill="rgb(223,20,43)" fg:x="1291" fg:w="4994"/><text x="17.2167%" y="334.50">readinto (socket.py:720)</text></g><g><title>getresponse (urllib3/connection.py:638) (5,000 samples, 65.71%)</title><rect x="16.9142%" y="260" width="65.7117%" height="15" fill="rgb(229,81,49)" fg:x="1287" fg:w="5000"/><text x="17.1642%" y="270.50">getresponse (urllib3/connection.py:638)</text></g><g><title>getresponse (http/client.py:1478) (4,998 samples, 65.69%)</title><rect x="16.9405%" y="276" width="65.6854%" height="15" fill="rgb(236,28,36)" fg:x="1289" fg:w="4998"/><text x="17.1905%" y="286.50">getresponse (http/client.py:1478)</text></g><g><title>_make_request (urllib3/connectionpool.py:540) (5,003 samples, 65.75%)</title><rect x="16.9142%" y="244" width="65.7511%" height="15" fill="rgb(249,185,26)" fg:x="1287" fg:w="5003"/><text x="17.1642%" y="254.50">_make_request (urllib3/connectionpool.py:540)</text></g><g><title>urlopen (urllib3/connectionpool.py:793) (5,225 samples, 68.67%)</title><rect x="14.0754%" y="228" width="68.6687%" height="15" fill="rgb(249,174,33)" fg:x="1071" fg:w="5225"/><text x="14.3254%" y="238.50">urlopen (urllib3/connectionpool.py:793)</text></g><g><title>send (requests/adapters.py:644) (5,234 samples, 68.79%)</title><rect x="14.0229%" y="212" width="68.7870%" height="15" fill="rgb(233,201,37)" fg:x="1067" fg:w="5234"/><text x="14.2729%" y="222.50">send (requests/adapters.py:644)</text></g><g><title>send (requests/sessions.py:703) (5,256 samples, 69.08%)</title><rect x="13.7469%" y="196" width="69.0761%" height="15" fill="rgb(221,78,26)" fg:x="1046" fg:w="5256"/><text x="13.9969%" y="206.50">send (requests/sessions.py:703)</text></g><g><title>read (http/client.py:494) (85 samples, 1.12%)</title><rect x="82.9281%" y="308" width="1.1171%" height="15" fill="rgb(250,127,30)" fg:x="6310" fg:w="85"/><text x="83.1781%" y="318.50"></text></g><g><title>readinto (socket.py:720) (85 samples, 1.12%)</title><rect x="82.9281%" y="324" width="1.1171%" height="15" fill="rgb(230,49,44)" fg:x="6310" fg:w="85"/><text x="83.1781%" y="334.50"></text></g><g><title>read (urllib3/response.py:1134) (92 samples, 1.21%)</title><rect x="82.8493%" y="260" width="1.2091%" height="15" fill="rgb(229,67,23)" fg:x="6304" fg:w="92"/><text x="83.0993%" y="270.50"></text></g><g><title>_raw_read (urllib3/response.py:1046) (86 samples, 1.13%)</title><rect x="82.9281%" y="276" width="1.1302%" height="15" fill="rgb(249,83,47)" fg:x="6310" fg:w="86"/><text x="83.1781%" y="286.50"></text></g><g><title>_fp_read (urllib3/response.py:1029) (86 samples, 1.13%)</title><rect x="82.9281%" y="292" width="1.1302%" height="15" fill="rgb(215,43,3)" fg:x="6310" fg:w="86"/><text x="83.1781%" y="302.50"></text></g><g><title>provider_sync (search/app.py:36) (5,427 samples, 71.32%)</title><rect x="12.7875%" y="132" width="71.3234%" height="15" fill="rgb(238,154,13)" fg:x="973" fg:w="5427"/><text x="13.0375%" y="142.50">provider_sync (search/app.py:36)</text></g><g><title>get (requests/api.py:73) (5,427 samples, 71.32%)</title><rect x="12.7875%" y="148" width="71.3234%" height="15" fill="rgb(219,56,2)" fg:x="973" fg:w="5427"/><text x="13.0375%" y="158.50">get (requests/api.py:73)</text></g><g><title>request (requests/api.py:59) (5,422 samples, 71.26%)</title><rect x="12.8532%" y="164" width="71.2577%" height="15" fill="rgb(233,0,4)" fg:x="978" fg:w="5422"/><text x="13.1032%" y="174.50">request (requests/api.py:59)</text></g><g><title>request (requests/sessions.py:589) (5,354 samples, 70.36%)</title><rect x="13.7469%" y="180" width="70.3640%" height="15" fill="rgb(235,30,7)" fg:x="1046" fg:w="5354"/><text x="13.9969%" y="190.50">request (requests/sessions.py:589)</text></g><g><title>send (requests/sessions.py:746) (97 samples, 1.27%)</title><rect x="82.8361%" y="196" width="1.2748%" height="15" fill="rgb(250,79,13)" fg:x="6303" fg:w="97"/><text x="83.0861%" y="206.50"></text></g><g><title>content (requests/models.py:902) (97 samples, 1.27%)</title><rect x="82.8361%" y="212" width="1.2748%" height="15" fill="rgb(211,146,34)" fg:x="6303" fg:w="97"/><text x="83.0861%" y="222.50"></text></g><g><title>generate (requests/models.py:820) (97 samples, 1.27%)</title><rect x="82.8361%" y="228" width="1.2748%" height="15" fill="rgb(228,22,38)" fg:x="6303" fg:w="97"/><text x="83.0861%" y="238.50"></text></g><g><title>stream (urllib3/response.py:1291) (97 samples, 1.27%)</title><rect x="82.8361%" y="244" width="1.2748%" height="15" fill="rgb(235,168,5)" fg:x="6303" fg:w="97"/><text x="83.0861%" y="254.50"></text></g><g><title>decode (json/decoder.py:338) (277 samples, 3.64%)</title><rect x="84.1503%" y="180" width="3.6404%" height="15" fill="rgb(221,155,16)" fg:x="6403" fg:w="277"/><text x="84.4003%" y="190.50">deco..</text></g><g><title>raw_decode (json/decoder.py:354) (277 samples, 3.64%)</title><rect x="84.1503%" y="196" width="3.6404%" height="15" fill="rgb(215,215,53)" fg:x="6403" fg:w="277"/><text x="84.4003%" y="206.50">raw_..</text></g><g><title>loads (json/__init__.py:346) (280 samples, 3.68%)</title><rect x="84.1372%" y="164" width="3.6799%" height="15" fill="rgb(223,4,10)" fg:x="6402" fg:w="280"/><text x="84.3872%" y="174.50">load..</text></g><g><title>provider_sync (search/app.py:44) (292 samples, 3.84%)</title><rect x="84.1241%" y="132" width="3.8376%" height="15" fill="rgb(234,103,6)" fg:x="6401" fg:w="292"/><text x="84.3741%" y="142.50">prov..</text></g><g><title>json (requests/models.py:976) (291 samples, 3.82%)</title><rect x="84.1372%" y="148" width="3.8244%" height="15" fill="rgb(227,97,0)" fg:x="6402" fg:w="291"/><text x="84.3872%" y="158.50">json..</text></g><g><title>text (requests/models.py:935) (11 samples, 0.14%)</title><rect x="87.8171%" y="164" width="0.1446%" height="15" fill="rgb(234,150,53)" fg:x="6682" fg:w="11"/><text x="88.0671%" y="174.50"></text></g><g><title>provider_sync (search/app.py:47) (10 samples, 0.13%)</title><rect x="87.9748%" y="132" width="0.1314%" height="15" fill="rgb(228,201,54)" fg:x="6694" fg:w="10"/><text x="88.2248%" y="142.50"></text></g><g><title>provider_sync (search/app.py:48) (27 samples, 0.35%)</title><rect x="88.1062%" y="132" width="0.3548%" height="15" fill="rgb(222,22,37)" fg:x="6704" fg:w="27"/><text x="88.3562%" y="142.50"></text></g><g><title>provider_sync (search/app.py:50) (23 samples, 0.30%)</title><rect x="88.4610%" y="132" width="0.3023%" height="15" fill="rgb(237,53,32)" fg:x="6731" fg:w="23"/><text x="88.7110%" y="142.50"></text></g><g><title>provider_sync (search/app.py:51) (26 samples, 0.34%)</title><rect x="88.7633%" y="132" width="0.3417%" height="15" fill="rgb(233,25,53)" fg:x="6754" fg:w="26"/><text x="89.0133%" y="142.50"></text></g><g><title>search (search/app.py:108) (5,962 samples, 78.35%)</title><rect x="11.5521%" y="116" width="78.3546%" height="15" fill="rgb(210,40,34)" fg:x="879" fg:w="5962"/><text x="11.8021%" y="126.50">search (search/app.py:108)</text></g><g><title>provider_sync (search/app.py:73) (61 samples, 0.80%)</title><rect x="89.1050%" y="132" width="0.8017%" height="15" fill="rgb(241,220,44)" fg:x="6780" fg:w="61"/><text x="89.3550%" y="142.50"></text></g><g><title>build_routes (common/routes.py:33) (12 samples, 0.16%)</title><rect x="90.0118%" y="132" width="0.1577%" height="15" fill="rgb(235,28,35)" fg:x="6849" fg:w="12"/><text x="90.2618%" y="142.50"></text></g><g><title>build_routes (common/routes.py:34) (53 samples, 0.70%)</title><rect x="90.1695%" y="132" width="0.6965%" height="15" fill="rgb(210,56,17)" fg:x="6861" fg:w="53"/><text x="90.4195%" y="142.50"></text></g><g><title>build_routes (common/routes.py:37) (24 samples, 0.32%)</title><rect x="90.8792%" y="132" width="0.3154%" height="15" fill="rgb(224,130,29)" fg:x="6915" fg:w="24"/><text x="91.1292%" y="142.50"></text></g><g><title>build_routes (common/routes.py:40) (22 samples, 0.29%)</title><rect x="91.2078%" y="132" width="0.2891%" height="15" fill="rgb(235,212,8)" fg:x="6940" fg:w="22"/><text x="91.4578%" y="142.50"></text></g><g><title>build_routes (common/routes.py:42) (30 samples, 0.39%)</title><rect x="91.4969%" y="132" width="0.3943%" height="15" fill="rgb(223,33,50)" fg:x="6962" fg:w="30"/><text x="91.7469%" y="142.50"></text></g><g><title>build_routes (common/routes.py:43) (114 samples, 1.50%)</title><rect x="91.8912%" y="132" width="1.4982%" height="15" fill="rgb(219,149,13)" fg:x="6992" fg:w="114"/><text x="92.1412%" y="142.50"></text></g><g><title>nsmallest (heapq.py:507) (23 samples, 0.30%)</title><rect x="93.3894%" y="148" width="0.3023%" height="15" fill="rgb(250,156,29)" fg:x="7106" fg:w="23"/><text x="93.6394%" y="158.50"></text></g><g><title>candidates (common/routes.py:74) (8 samples, 0.11%)</title><rect x="93.5865%" y="164" width="0.1051%" height="15" fill="rgb(216,193,19)" fg:x="7121" fg:w="8"/><text x="93.8365%" y="174.50"></text></g><g><title>candidates (common/routes.py:55) (15 samples, 0.20%)</title><rect x="93.7443%" y="164" width="0.1971%" height="15" fill="rgb(216,135,14)" fg:x="7133" fg:w="15"/><text x="93.9943%" y="174.50"></text></g><g><title>candidates (common/routes.py:57) (36 samples, 0.47%)</title><rect x="93.9414%" y="164" width="0.4731%" height="15" fill="rgb(241,47,5)" fg:x="7148" fg:w="36"/><text x="94.1914%" y="174.50"></text></g><g><title>candidates (common/routes.py:59) (25 samples, 0.33%)</title><rect x="94.4145%" y="164" width="0.3286%" height="15" fill="rgb(233,42,35)" fg:x="7184" fg:w="25"/><text x="94.6645%" y="174.50"></text></g><g><title>can_connect (common/routes.py:12) (58 samples, 0.76%)</title><rect x="95.5842%" y="180" width="0.7623%" height="15" fill="rgb(231,13,6)" fg:x="7273" fg:w="58"/><text x="95.8342%" y="190.50"></text></g><g><title>can_connect (common/routes.py:13) (49 samples, 0.64%)</title><rect x="96.3464%" y="180" width="0.6440%" height="15" fill="rgb(207,181,40)" fg:x="7331" fg:w="49"/><text x="96.5964%" y="190.50"></text></g><g><title>can_connect (common/routes.py:16) (28 samples, 0.37%)</title><rect x="96.9904%" y="180" width="0.3680%" height="15" fill="rgb(254,173,49)" fg:x="7380" fg:w="28"/><text x="97.2404%" y="190.50"></text></g><g><title>candidates (common/routes.py:62) (220 samples, 2.89%)</title><rect x="94.7562%" y="164" width="2.8913%" height="15" fill="rgb(221,1,38)" fg:x="7210" fg:w="220"/><text x="95.0062%" y="174.50">ca..</text></g><g><title>can_connect (common/routes.py:17) (22 samples, 0.29%)</title><rect x="97.3584%" y="180" width="0.2891%" height="15" fill="rgb(206,124,46)" fg:x="7408" fg:w="22"/><text x="97.6084%" y="190.50"></text></g><g><title>candidates (common/routes.py:71) (16 samples, 0.21%)</title><rect x="97.7527%" y="164" width="0.2103%" height="15" fill="rgb(249,21,11)" fg:x="7438" fg:w="16"/><text x="98.0027%" y="174.50"></text></g><g><title>can_connect (common/routes.py:12) (22 samples, 0.29%)</title><rect x="98.1864%" y="180" width="0.2891%" height="15" fill="rgb(222,201,40)" fg:x="7471" fg:w="22"/><text x="98.4364%" y="190.50"></text></g><g><title>can_connect (common/routes.py:13) (27 samples, 0.35%)</title><rect x="98.4755%" y="180" width="0.3548%" height="15" fill="rgb(235,61,29)" fg:x="7493" fg:w="27"/><text x="98.7255%" y="190.50"></text></g><g><title>can_connect (common/routes.py:16) (14 samples, 0.18%)</title><rect x="98.8303%" y="180" width="0.1840%" height="15" fill="rgb(219,207,3)" fg:x="7520" fg:w="14"/><text x="99.0803%" y="190.50"></text></g><g><title>candidates (common/routes.py:73) (83 samples, 1.09%)</title><rect x="97.9629%" y="164" width="1.0908%" height="15" fill="rgb(222,56,46)" fg:x="7454" fg:w="83"/><text x="98.2129%" y="174.50"></text></g><g><title>make_route (common/routes.py:24) (25 samples, 0.33%)</title><rect x="99.1195%" y="180" width="0.3286%" height="15" fill="rgb(239,76,54)" fg:x="7542" fg:w="25"/><text x="99.3695%" y="190.50"></text></g><g><title>&lt;genexpr&gt; (common/routes.py:24) (16 samples, 0.21%)</title><rect x="99.2377%" y="196" width="0.2103%" height="15" fill="rgb(231,124,27)" fg:x="7551" fg:w="16"/><text x="99.4877%" y="206.50"></text></g><g><title>nsmallest (heapq.py:514) (439 samples, 5.77%)</title><rect x="93.6917%" y="148" width="5.7695%" height="15" fill="rgb(249,195,6)" fg:x="7129" fg:w="439"/><text x="93.9417%" y="158.50">nsmalle..</text></g><g><title>candidates (common/routes.py:74) (31 samples, 0.41%)</title><rect x="99.0538%" y="164" width="0.4074%" height="15" fill="rgb(237,174,47)" fg:x="7537" fg:w="31"/><text x="99.3038%" y="174.50"></text></g><g><title>search (search/app.py:124) (737 samples, 9.69%)</title><rect x="89.9067%" y="116" width="9.6859%" height="15" fill="rgb(206,201,31)" fg:x="6841" fg:w="737"/><text x="90.1567%" y="126.50">search (search..</text></g><g><title>build_routes (common/routes.py:76) (472 samples, 6.20%)</title><rect x="93.3894%" y="132" width="6.2032%" height="15" fill="rgb(231,57,52)" fg:x="7106" fg:w="472"/><text x="93.6394%" y="142.50">build_ro..</text></g><g><title>run (anyio/_backends/_asyncio.py:1124) (7,267 samples, 95.51%)</title><rect x="4.1924%" y="100" width="95.5053%" height="15" fill="rgb(248,177,22)" fg:x="319" fg:w="7267"/><text x="4.4424%" y="110.50">run (anyio/_backends/_asyncio.py:1124)</text></g><g><title>search (search/app.py:136) (8 samples, 0.11%)</title><rect x="99.5926%" y="116" width="0.1051%" height="15" fill="rgb(215,211,37)" fg:x="7578" fg:w="8"/><text x="99.8426%" y="126.50"></text></g><g><title>run (anyio/_backends/_asyncio.py:1133) (22 samples, 0.29%)</title><rect x="99.6977%" y="100" width="0.2891%" height="15" fill="rgb(241,128,51)" fg:x="7586" fg:w="22"/><text x="99.9477%" y="110.50"></text></g><g><title>call_soon_threadsafe (asyncio/base_events.py:850) (22 samples, 0.29%)</title><rect x="99.6977%" y="116" width="0.2891%" height="15" fill="rgb(227,165,31)" fg:x="7586" fg:w="22"/><text x="99.9477%" y="126.50"></text></g><g><title>_write_to_self (asyncio/selector_events.py:152) (22 samples, 0.29%)</title><rect x="99.6977%" y="132" width="0.2891%" height="15" fill="rgb(228,167,24)" fg:x="7586" fg:w="22"/><text x="99.9477%" y="142.50"></text></g><g><title>all (7,609 samples, 100%)</title><rect x="0.0000%" y="52" width="100.0000%" height="15" fill="rgb(228,143,12)" fg:x="0" fg:w="7609"/><text x="0.2500%" y="62.50"></text></g><g><title>_bootstrap (threading.py:1032) (7,290 samples, 95.81%)</title><rect x="4.1924%" y="68" width="95.8076%" height="15" fill="rgb(249,149,8)" fg:x="319" fg:w="7290"/><text x="4.4424%" y="78.50">_bootstrap (threading.py:1032)</text></g><g><title>_bootstrap_inner (threading.py:1075) (7,290 samples, 95.81%)</title><rect x="4.1924%" y="84" width="95.8076%" height="15" fill="rgb(243,35,44)" fg:x="319" fg:w="7290"/><text x="4.4424%" y="94.50">_bootstrap_inner (threading.py:1075)</text></g></svg></svg>
